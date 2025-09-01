@@ -10,13 +10,24 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/net/html"
 )
 
 // tokens is a counting semaphore used to
 // enforce a limit of 20 concurrent requests.
-var tokens = make(chan struct{}, 50)
+var tokens = make(chan struct{}, 20)
+
+var client = &http.Client{
+	Transport: &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     30 * time.Second,
+	},
+	Timeout: 15 * time.Second,
+}
 
 func crawl(pageUrl string) []string {
 	fmt.Println("正在爬取:", pageUrl)
@@ -29,7 +40,7 @@ func crawl(pageUrl string) []string {
 		return nil
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 4.4.2; AK888-902A Build/KVT49L) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/30.0.0.0 Mobile Safari/537.36")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	<-tokens // release the token
 
 	if err != nil {
@@ -65,7 +76,7 @@ func savePage(pageUrl string, body []byte) {
 		fmt.Printf("无法解析 URL %s: %s\n", pageUrl, err)
 		return
 	}
-	filename := parsedUrl.Host + strings.Replace(parsedUrl.Path, "/", "_", -1)
+	filename := strings.Replace(parsedUrl.Path, "/", "_", -1)
 	if filename == "" {
 		filename = "index"
 	}
@@ -74,7 +85,7 @@ func savePage(pageUrl string, body []byte) {
 	}
 
 	// 确保 crawled_pages 目录存在
-	dir := "crawled_pages"
+	dir := "crawled_pages" + "/" + parsedUrl.Host
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		os.Mkdir(dir, 0755)
 	}
@@ -156,14 +167,19 @@ func main() {
 
 	// Crawl the web concurrently.
 	seen := make(map[string]bool)
+	var mu sync.Mutex
+
 	for ; n > 0; n-- {
 		item := <-worklist
 		if item.depth >= *depth {
 			continue
 		}
 		for _, link := range item.links {
+			mu.Lock()
 			if !seen[link] {
 				seen[link] = true
+				mu.Unlock()
+
 				n++
 				go func(link string, depth int) {
 					foundLinks := crawl(link)
@@ -171,6 +187,8 @@ func main() {
 						worklist <- workItem{links: foundLinks, depth: depth + 1}
 					}
 				}(link, item.depth)
+			} else {
+				mu.Unlock()
 			}
 		}
 	}
